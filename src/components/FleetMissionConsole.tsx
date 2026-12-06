@@ -257,9 +257,19 @@ export function FleetMissionConsole() {
     client.on("connect", () => {
       setMqttConnected(true);
       client.subscribe("rcfleet/+/telemetry");
+      client.subscribe("rcfleet/+/camera");
     });
     client.on("close", () => setMqttConnected(false));
-    client.on("message", (_topic, payload) => {
+    client.on("message", (topic, payload) => {
+      if (topic.endsWith("/camera")) {
+        const blob = new Blob([new Uint8Array(payload)], { type: "image/jpeg" });
+        const nextUrl = URL.createObjectURL(blob);
+        setCloudFrameUrl((prevUrl) => {
+          if (prevUrl && prevUrl.startsWith("blob:")) URL.revokeObjectURL(prevUrl);
+          return nextUrl;
+        });
+        return;
+      }
       try {
         const tel = JSON.parse(payload.toString()) as Partial<VehicleTelemetry> & { deviceId: string };
         setTelemetryMap((prev) => ({
@@ -347,7 +357,7 @@ export function FleetMissionConsole() {
   }, []);
 
   useEffect(() => {
-    if (!isRemoteHost || !nodeHost.includes("localhost") || activeSpec.deviceId !== "CAR_001" || !activeTel.mountedPhoneOnline) {
+    if (mqttConnected || !isRemoteHost || !nodeHost.includes("localhost") || activeSpec.deviceId !== "CAR_001" || !activeTel.mountedPhoneOnline) {
       return;
     }
     let cancelled = false;
@@ -371,7 +381,7 @@ export function FleetMissionConsole() {
       clearInterval(timer);
       if (prevUrl) URL.revokeObjectURL(prevUrl);
     };
-  }, [isRemoteHost, nodeHost, activeSpec.deviceId, activeTel.mountedPhoneOnline]);
+  }, [mqttConnected, isRemoteHost, nodeHost, activeSpec.deviceId, activeTel.mountedPhoneOnline]);
 
   const mjpegUrl = isRemoteHost && nodeHost.includes("localhost")
     ? (cloudFrameUrl || "/api/camera?deviceId=CAR_001")
