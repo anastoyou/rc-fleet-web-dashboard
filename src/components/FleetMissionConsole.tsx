@@ -118,6 +118,8 @@ export function FleetMissionConsole() {
   // Poll Local Mounted AI Node (/api/status)
   useEffect(() => {
     let cancelled = false;
+    const isRemoteHost = typeof window !== "undefined" && window.location.hostname !== "localhost" && window.location.hostname !== "127.0.0.1";
+    if (isRemoteHost && nodeHost.includes("localhost")) return;
     const timer = setInterval(async () => {
       if (!nodeHost.trim()) return;
       try {
@@ -332,7 +334,10 @@ export function FleetMissionConsole() {
     }
   };
 
-  const mjpegUrl = `${nodeHost.replace(/\/$/, "")}/stream.mjpg`;
+  const isRemoteHost = typeof window !== "undefined" && window.location.hostname !== "localhost" && window.location.hostname !== "127.0.0.1";
+  const mjpegUrl = isRemoteHost && nodeHost.includes("localhost")
+    ? "/api/camera?deviceId=CAR_001"
+    : `${nodeHost.replace(/\/$/, "")}/stream.mjpg`;
 
   return (
     <div className="min-h-[100dvh] flex flex-col bg-zinc-950 text-zinc-100">
