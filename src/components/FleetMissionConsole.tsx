@@ -70,7 +70,7 @@ export function FleetMissionConsole() {
       if (mqttRef.current && mqttConnected) {
         mqttRef.current.publish(`rcfleet/${cmd.deviceId}/cmd`, JSON.stringify(cmd));
       }
-      if (nodeHost.trim()) {
+      if (nodeHost.trim() && !(isRemoteHost && nodeHost.includes("localhost"))) {
         try {
           await fetch(`${nodeHost.replace(/\/$/, "")}/api/command`, {
             method: "POST",
@@ -91,7 +91,7 @@ export function FleetMissionConsole() {
       if (mqttRef.current && mqttConnected) {
         mqttRef.current.publish(`rcfleet/${activeSpec.deviceId}/config`, body);
       }
-      if (nodeHost.trim()) {
+      if (nodeHost.trim() && !(isRemoteHost && nodeHost.includes("localhost"))) {
         try {
           await fetch(`${nodeHost.replace(/\/$/, "")}/api/config`, {
             method: "POST",
@@ -261,10 +261,15 @@ export function FleetMissionConsole() {
     client.on("close", () => setMqttConnected(false));
     client.on("message", (_topic, payload) => {
       try {
-        const tel = JSON.parse(payload.toString()) as VehicleTelemetry;
+        const tel = JSON.parse(payload.toString()) as Partial<VehicleTelemetry> & { deviceId: string };
         setTelemetryMap((prev) => ({
           ...prev,
-          [tel.deviceId]: { ...tel, connectionTier: "CLOUD_MQTTS", cloudConnected: true },
+          [tel.deviceId]: {
+            ...prev[tel.deviceId],
+            ...tel,
+            connectionTier: "CLOUD_MQTTS",
+            cloudConnected: true,
+          },
         }));
       } catch {
         // Ignore non-JSON messages
