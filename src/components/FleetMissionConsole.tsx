@@ -340,13 +340,41 @@ export function FleetMissionConsole() {
   };
 
   const [isRemoteHost, setIsRemoteHost] = useState(false);
+  const [cloudFrameUrl, setCloudFrameUrl] = useState<string | null>(null);
 
   useEffect(() => {
     setIsRemoteHost(window.location.hostname !== "localhost" && window.location.hostname !== "127.0.0.1");
   }, []);
 
+  useEffect(() => {
+    if (!isRemoteHost || !nodeHost.includes("localhost") || activeSpec.deviceId !== "CAR_001" || !activeTel.mountedPhoneOnline) {
+      return;
+    }
+    let cancelled = false;
+    let prevUrl: string | null = null;
+    const timer = setInterval(async () => {
+      try {
+        const res = await fetch(`/api/camera?deviceId=CAR_001&t=${Date.now()}`, { cache: "no-store" });
+        if (!res.ok || cancelled) return;
+        const blob = await res.blob();
+        if (cancelled || blob.size === 0) return;
+        const nextUrl = URL.createObjectURL(blob);
+        if (prevUrl) URL.revokeObjectURL(prevUrl);
+        prevUrl = nextUrl;
+        setCloudFrameUrl(nextUrl);
+      } catch {
+        // Ignore transient fetch errors
+      }
+    }, 250);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      if (prevUrl) URL.revokeObjectURL(prevUrl);
+    };
+  }, [isRemoteHost, nodeHost, activeSpec.deviceId, activeTel.mountedPhoneOnline]);
+
   const mjpegUrl = isRemoteHost && nodeHost.includes("localhost")
-    ? "/api/camera?deviceId=CAR_001"
+    ? (cloudFrameUrl || "/api/camera?deviceId=CAR_001")
     : `${nodeHost.replace(/\/$/, "")}/stream.mjpg`;
 
   return (
