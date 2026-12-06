@@ -37,9 +37,9 @@ import { PointerStick } from "./PointerStick";
 export function FleetMissionConsole() {
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [nodeHost, setNodeHost] = useState("http://localhost:8765");
-  const [mqttBrokerUrl, setMqttBrokerUrl] = useState("");
-  const [mqttUser, setMqttUser] = useState("");
-  const [mqttPass, setMqttPass] = useState("");
+  const [mqttBrokerUrl, setMqttBrokerUrl] = useState("wss://c1f9e1d8.ala.us-east-1.emqxsl.com:8084/mqtt");
+  const [mqttUser, setMqttUser] = useState("rcfleet");
+  const [mqttPass, setMqttPass] = useState("RcFleet!2026#Mqtt");
   const [mqttConnected, setMqttConnected] = useState(false);
 
   const [telemetryMap, setTelemetryMap] = useState<Record<string, VehicleTelemetry>>(() => {
