@@ -268,6 +268,10 @@ export function FleetMissionConsole() {
           if (prevUrl && prevUrl.startsWith("blob:")) URL.revokeObjectURL(prevUrl);
           return nextUrl;
         });
+        setTelemetryMap((prev) => ({
+          ...prev,
+          CAR_001: { ...prev.CAR_001, mountedPhoneOnline: true, cameraStreaming: true },
+        }));
         return;
       }
       try {
@@ -501,7 +505,7 @@ export function FleetMissionConsole() {
         <div className="lg:col-span-8 flex flex-col gap-4">
           {/* Live FPV Video / Vehicle Stage */}
           <div className="relative rounded-2xl bg-zinc-900 border border-zinc-800 overflow-hidden min-h-[340px] flex flex-col justify-between">
-            {activeSpec.deviceId === "CAR_001" && activeTel.mountedPhoneOnline ? (
+            {activeSpec.deviceId === "CAR_001" && (activeTel.mountedPhoneOnline || cloudFrameUrl !== null) ? (
               // eslint-disable-next-line @next/next/no-img-element
               <img
                 src={mjpegUrl}
