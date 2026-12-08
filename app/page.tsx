@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
 
@@ -54,7 +54,6 @@ export default function RcControllerPage() {
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
-  const webrtcWsRef = useRef<WebSocket | null>(null);
   const iceServersRef = useRef<RTCIceServer[]>(DEFAULT_ICE);
   const afterSignalIdRef = useRef(0);
   const pendingCandidatesRef = useRef<RTCIceCandidateInit[]>([]);
@@ -163,26 +162,39 @@ export default function RcControllerPage() {
     sendControlJson({ type: "drive", deviceId: "CAR_001", steer: 0, throttle: 0, eStop: false });
   }, [sendControlJson]);
 
-  // --- Independent WebRTC Signaling + PeerConnection ---
+  // --- Independent WebRTC Signaling (REST + Neon, instance-independent) + PeerConnection ---
+  const sidRef = useRef(Math.random().toString(36).slice(2, 10));
+  const seenCandRef = useRef<Set<string>>(new Set());
+  const lastOfferSdpRef = useRef("");
+  const pollingBusyRef = useRef(false);
+
   const sendWebRtcSignal = useCallback(async (payload: Record<string, unknown>) => {
-    const ws = webrtcWsRef.current;
-    const text = JSON.stringify(payload);
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(text);
+    try {
+      await fetch("/api/webrtc/signal", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          deviceId: "CAR_001",
+          target: "camera",
+          payload: { ...payload, sid: sidRef.current },
+        }),
+      });
+    } catch {
+      // ignore transient network errors
     }
-    fetch("/api/webrtc/signal", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ deviceId: "CAR_001", target: "camera", payload }),
-    }).catch(() => {});
   }, []);
 
-  const teardownPeer = useCallback(() => {
+  const teardownPeer = useCallback((rotateSid = false) => {
     if (pcRef.current) {
       pcRef.current.close();
       pcRef.current = null;
     }
     pendingCandidatesRef.current = [];
+    seenCandRef.current.clear();
+    lastOfferSdpRef.current = "";
+    if (rotateSid) {
+      sidRef.current = Math.random().toString(36).slice(2, 10);
+    }
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
@@ -192,21 +204,29 @@ export default function RcControllerPage() {
   const handleIncomingSignal = useCallback(
     async (msg: Record<string, unknown>) => {
       const type = msg.type as string | undefined;
-      if (type === "ice-config" && Array.isArray(msg.iceServers)) {
-        iceServersRef.current = msg.iceServers as RTCIceServer[];
-        return;
+      const msgSid = msg.sid as string | undefined;
+      if ((type === "offer" || type === "candidate") && msgSid && msgSid !== sidRef.current) {
+        return; // stale signal from an older viewer session
       }
       if (type === "camera-offline") {
-        teardownPeer();
+        teardownPeer(true);
         return;
       }
       if (type === "camera-ready") {
-        setCamState("CONNECTING");
-        await sendWebRtcSignal({ type: "viewer-ready", deviceId: "CAR_001" });
+        if (pcRef.current?.connectionState !== "connected") {
+          setCamState((s) => (s === "LIVE" ? s : "CONNECTING"));
+          await sendWebRtcSignal({ type: "viewer-ready", deviceId: "CAR_001" });
+        }
         return;
       }
       if (type === "offer" && typeof msg.sdp === "string") {
-        teardownPeer();
+        if (msg.sdp === lastOfferSdpRef.current) return;
+        lastOfferSdpRef.current = msg.sdp;
+        if (pcRef.current) {
+          pcRef.current.close();
+          pcRef.current = null;
+        }
+        seenCandRef.current.clear();
         setCamState("CONNECTING");
         const servers = [...iceServersRef.current];
         if (turnUrl.trim()) {
@@ -220,10 +240,13 @@ export default function RcControllerPage() {
         pcRef.current = pc;
 
         pc.ontrack = (ev) => {
-          if (videoRef.current && ev.streams[0]) {
-            videoRef.current.srcObject = ev.streams[0];
-            setCamState("LIVE");
-          }
+          const video = videoRef.current;
+          if (!video) return;
+          const stream = ev.streams[0] ?? new MediaStream([ev.track]);
+          video.srcObject = stream;
+          video.muted = true;
+          video.play().catch(() => {});
+          setCamState("LIVE");
         };
 
         pc.onicecandidate = (ev) => {
@@ -238,14 +261,11 @@ export default function RcControllerPage() {
         };
 
         pc.onconnectionstatechange = () => {
+          if (pc !== pcRef.current) return;
           if (pc.connectionState === "connected") {
             setCamState("LIVE");
-          } else if (
-            pc.connectionState === "failed" ||
-            pc.connectionState === "disconnected" ||
-            pc.connectionState === "closed"
-          ) {
-            teardownPeer();
+          } else if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+            teardownPeer(true);
           }
         };
 
@@ -260,6 +280,8 @@ export default function RcControllerPage() {
         return;
       }
       if (type === "candidate" && typeof msg.candidate === "string") {
+        if (seenCandRef.current.has(msg.candidate)) return;
+        seenCandRef.current.add(msg.candidate);
         const cand: RTCIceCandidateInit = {
           candidate: msg.candidate,
           sdpMid: (msg.sdpMid as string) ?? "0",
@@ -277,40 +299,23 @@ export default function RcControllerPage() {
 
   useEffect(() => {
     let closed = false;
-    let wsTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastViewerReadyMs = 0;
 
-    const connectSignaling = () => {
-      if (closed) return;
-      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const ws = new WebSocket(`${proto}//${window.location.host}/api/ws/webrtc?role=viewer&deviceId=CAR_001`);
-      webrtcWsRef.current = ws;
-
-      ws.onopen = () => {
-        sendWebRtcSignal({ type: "viewer-ready", deviceId: "CAR_001" });
-      };
-
-      ws.onmessage = (ev) => {
-        if (typeof ev.data !== "string" || ev.data === "pong") return;
-        try {
-          handleIncomingSignal(JSON.parse(ev.data) as Record<string, unknown>);
-        } catch {
-          // ignore
-        }
-      };
-
-      ws.onclose = () => {
-        if (!closed) {
-          wsTimer = setTimeout(connectSignaling, 3000);
-        }
-      };
-      ws.onerror = () => ws.close();
+    // Announce this viewer immediately, then keep announcing every 4s until video is LIVE
+    const announce = () => {
+      const state = pcRef.current?.connectionState;
+      if (state === "connected") return;
+      const now = Date.now();
+      if (now - lastViewerReadyMs < 3500) return;
+      lastViewerReadyMs = now;
+      sendWebRtcSignal({ type: "viewer-ready", deviceId: "CAR_001" });
     };
+    announce();
+    const announceTimer = setInterval(announce, 1000);
 
-    connectSignaling();
-
-    // Cross-instance Neon signaling fallback poll when not yet LIVE
     const pollTimer = setInterval(async () => {
-      if (closed || pcRef.current?.connectionState === "connected") return;
+      if (closed || pollingBusyRef.current) return;
+      pollingBusyRef.current = true;
       try {
         const res = await fetch(
           `/api/webrtc/signal?deviceId=CAR_001&target=viewer&afterId=${afterSignalIdRef.current}`,
@@ -318,7 +323,7 @@ export default function RcControllerPage() {
         );
         if (!res.ok) return;
         const data = (await res.json()) as {
-          signals?: Array<{ id: number; payload: Record<string, unknown> }>;
+          signals?: Array<{ id: number | string; payload: Record<string, unknown> }>;
           iceServers?: RTCIceServer[];
         };
         if (Array.isArray(data.iceServers)) {
@@ -326,20 +331,22 @@ export default function RcControllerPage() {
         }
         if (Array.isArray(data.signals)) {
           for (const s of data.signals) {
-            afterSignalIdRef.current = Math.max(afterSignalIdRef.current, s.id);
+            const id = Number(s.id);
+            afterSignalIdRef.current = Math.max(afterSignalIdRef.current, id);
             await handleIncomingSignal(s.payload);
           }
         }
       } catch {
         // ignore
+      } finally {
+        pollingBusyRef.current = false;
       }
-    }, 1500);
+    }, 700);
 
     return () => {
       closed = true;
-      if (wsTimer) clearTimeout(wsTimer);
+      clearInterval(announceTimer);
       clearInterval(pollTimer);
-      webrtcWsRef.current?.close();
       teardownPeer();
     };
   }, [handleIncomingSignal, sendWebRtcSignal, teardownPeer]);
@@ -447,7 +454,7 @@ export default function RcControllerPage() {
           <div className="px-4 py-2 rounded-full border border-zinc-800 bg-zinc-900/80 text-xs font-mono tracking-wider text-zinc-400">
             {camState === "CONNECTING"
               ? "WEBRTC HANDSHAKING WITH MOUNTED PHONE..."
-              : "CAMERA OFFLINE — ESP32 DIRECT CONTROL ACTIVE"}
+              : "CAMERA OFFLINE â€” ESP32 DIRECT CONTROL ACTIVE"}
           </div>
         </div>
       )}
@@ -672,3 +679,4 @@ export default function RcControllerPage() {
     </main>
   );
 }
+
