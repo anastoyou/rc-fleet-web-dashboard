@@ -1,0 +1,674 @@
+"use client";
+
+import React, { useCallback, useEffect, useRef, useState } from "react";
+
+interface EspTelemetry {
+  type?: string;
+  deviceId?: string;
+  battV?: number;
+  battPct?: number;
+  ip?: string;
+  ssid?: string;
+  rssi?: number;
+  mode?: string;
+  ws?: boolean;
+  phoneOnline?: boolean;
+  phoneBatt?: number;
+  chargeRelay?: boolean;
+  eStop?: boolean;
+  steer?: number;
+  throttle?: number;
+  lat?: number;
+  lng?: number;
+  online?: boolean;
+}
+
+const DEFAULT_ICE: RTCIceServer[] = [
+  { urls: "stun:stun.l.google.com:19302" },
+  { urls: "stun:stun1.l.google.com:19302" },
+  { urls: "stun:global.stun.twilio.com:3478" },
+];
+
+export default function RcControllerPage() {
+  // === 1. Independent Vehicle Control WebSocket State ===
+  const [wsConnected, setWsConnected] = useState(false);
+  const [espOnline, setEspOnline] = useState(false);
+  const [telemetry, setTelemetry] = useState<EspTelemetry>({});
+  const [eStopLatched, setEStopLatched] = useState(false);
+
+  const steerRef = useRef(0);
+  const throttleRef = useRef(0);
+  const [uiSteer, setUiSteer] = useState(0);
+  const [uiThrottle, setUiThrottle] = useState(0);
+  const seqRef = useRef(1);
+  const controlWsRef = useRef<WebSocket | null>(null);
+
+  // === 2. Independent WebRTC Video State ===
+  const [camState, setCamState] = useState<"OFFLINE" | "CONNECTING" | "LIVE">("OFFLINE");
+  const [torchOn, setTorchOn] = useState(false);
+  const [frontCam, setFrontCam] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+  const [turnUrl, setTurnUrl] = useState("");
+  const [turnUser, setTurnUser] = useState("");
+  const [turnPass, setTurnPass] = useState("");
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const pcRef = useRef<RTCPeerConnection | null>(null);
+  const webrtcWsRef = useRef<WebSocket | null>(null);
+  const iceServersRef = useRef<RTCIceServer[]>(DEFAULT_ICE);
+  const afterSignalIdRef = useRef(0);
+  const pendingCandidatesRef = useRef<RTCIceCandidateInit[]>([]);
+
+  // --- Send Control Command over WebSocket ---
+  const sendControlJson = useCallback((obj: Record<string, unknown>) => {
+    const ws = controlWsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(obj));
+    }
+  }, []);
+
+  // --- Independent Control WebSocket Connection + Exponential Backoff ---
+  useEffect(() => {
+    let closed = false;
+    let retryMs = 500;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let pingTimer: ReturnType<typeof setInterval> | null = null;
+
+    const connect = () => {
+      if (closed) return;
+      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const ws = new WebSocket(`${proto}//${window.location.host}/api/ws/control?role=controller&deviceId=CAR_001`);
+      controlWsRef.current = ws;
+
+      ws.onopen = () => {
+        retryMs = 500;
+        setWsConnected(true);
+        pingTimer = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) ws.send("ping");
+        }, 10000);
+      };
+
+      ws.onmessage = (ev) => {
+        if (typeof ev.data !== "string" || ev.data === "pong") return;
+        try {
+          const data = JSON.parse(ev.data) as EspTelemetry;
+          if (data.type === "esp_status") {
+            setEspOnline(Boolean(data.online));
+          } else if (data.type === "telemetry" || data.battV !== undefined) {
+            setEspOnline(true);
+            setTelemetry(data);
+          }
+        } catch {
+          // ignore malformed
+        }
+      };
+
+      const onDrop = () => {
+        setWsConnected(false);
+        setEspOnline(false);
+        if (pingTimer) clearInterval(pingTimer);
+        if (!closed) {
+          timer = setTimeout(connect, retryMs);
+          retryMs = Math.min(retryMs * 2, 5000);
+        }
+      };
+
+      ws.onclose = onDrop;
+      ws.onerror = () => ws.close();
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      if (timer) clearTimeout(timer);
+      if (pingTimer) clearInterval(pingTimer);
+      controlWsRef.current?.close();
+    };
+  }, []);
+
+  // --- 20 Hz Drive Loop (independent of WebRTC) ---
+  useEffect(() => {
+    const iv = setInterval(() => {
+      if (eStopLatched) return;
+      const s = steerRef.current;
+      const t = throttleRef.current;
+      if (Math.abs(s) > 0.02 || Math.abs(t) > 0.02) {
+        sendControlJson({
+          type: "drive",
+          deviceId: "CAR_001",
+          seq: seqRef.current++,
+          steer: Number(s.toFixed(2)),
+          throttle: Number(t.toFixed(2)),
+          eStop: false,
+        });
+      }
+    }, 50);
+    return () => clearInterval(iv);
+  }, [eStopLatched, sendControlJson]);
+
+  const triggerEStop = useCallback(() => {
+    setEStopLatched(true);
+    steerRef.current = 0;
+    throttleRef.current = 0;
+    setUiSteer(0);
+    setUiThrottle(0);
+    const pkt = { type: "estop", deviceId: "CAR_001", steer: 0, throttle: 0, eStop: true };
+    sendControlJson(pkt);
+    setTimeout(() => sendControlJson(pkt), 60);
+    setTimeout(() => sendControlJson(pkt), 140);
+  }, [sendControlJson]);
+
+  const resumeDrive = useCallback(() => {
+    setEStopLatched(false);
+    sendControlJson({ type: "drive", deviceId: "CAR_001", steer: 0, throttle: 0, eStop: false });
+  }, [sendControlJson]);
+
+  // --- Independent WebRTC Signaling + PeerConnection ---
+  const sendWebRtcSignal = useCallback(async (payload: Record<string, unknown>) => {
+    const ws = webrtcWsRef.current;
+    const text = JSON.stringify(payload);
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(text);
+    }
+    fetch("/api/webrtc/signal", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceId: "CAR_001", target: "camera", payload }),
+    }).catch(() => {});
+  }, []);
+
+  const teardownPeer = useCallback(() => {
+    if (pcRef.current) {
+      pcRef.current.close();
+      pcRef.current = null;
+    }
+    pendingCandidatesRef.current = [];
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setCamState("OFFLINE");
+  }, []);
+
+  const handleIncomingSignal = useCallback(
+    async (msg: Record<string, unknown>) => {
+      const type = msg.type as string | undefined;
+      if (type === "ice-config" && Array.isArray(msg.iceServers)) {
+        iceServersRef.current = msg.iceServers as RTCIceServer[];
+        return;
+      }
+      if (type === "camera-offline") {
+        teardownPeer();
+        return;
+      }
+      if (type === "camera-ready") {
+        setCamState("CONNECTING");
+        await sendWebRtcSignal({ type: "viewer-ready", deviceId: "CAR_001" });
+        return;
+      }
+      if (type === "offer" && typeof msg.sdp === "string") {
+        teardownPeer();
+        setCamState("CONNECTING");
+        const servers = [...iceServersRef.current];
+        if (turnUrl.trim()) {
+          servers.push({
+            urls: turnUrl.trim(),
+            username: turnUser.trim() || undefined,
+            credential: turnPass.trim() || undefined,
+          });
+        }
+        const pc = new RTCPeerConnection({ iceServers: servers });
+        pcRef.current = pc;
+
+        pc.ontrack = (ev) => {
+          if (videoRef.current && ev.streams[0]) {
+            videoRef.current.srcObject = ev.streams[0];
+            setCamState("LIVE");
+          }
+        };
+
+        pc.onicecandidate = (ev) => {
+          if (ev.candidate) {
+            sendWebRtcSignal({
+              type: "candidate",
+              candidate: ev.candidate.candidate,
+              sdpMid: ev.candidate.sdpMid,
+              sdpMLineIndex: ev.candidate.sdpMLineIndex,
+            });
+          }
+        };
+
+        pc.onconnectionstatechange = () => {
+          if (pc.connectionState === "connected") {
+            setCamState("LIVE");
+          } else if (
+            pc.connectionState === "failed" ||
+            pc.connectionState === "disconnected" ||
+            pc.connectionState === "closed"
+          ) {
+            teardownPeer();
+          }
+        };
+
+        await pc.setRemoteDescription({ type: "offer", sdp: msg.sdp });
+        for (const c of pendingCandidatesRef.current) {
+          await pc.addIceCandidate(c).catch(() => {});
+        }
+        pendingCandidatesRef.current = [];
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        await sendWebRtcSignal({ type: "answer", sdp: answer.sdp });
+        return;
+      }
+      if (type === "candidate" && typeof msg.candidate === "string") {
+        const cand: RTCIceCandidateInit = {
+          candidate: msg.candidate,
+          sdpMid: (msg.sdpMid as string) ?? "0",
+          sdpMLineIndex: (msg.sdpMLineIndex as number) ?? 0,
+        };
+        if (pcRef.current && pcRef.current.remoteDescription) {
+          await pcRef.current.addIceCandidate(cand).catch(() => {});
+        } else {
+          pendingCandidatesRef.current.push(cand);
+        }
+      }
+    },
+    [sendWebRtcSignal, teardownPeer, turnPass, turnUrl, turnUser]
+  );
+
+  useEffect(() => {
+    let closed = false;
+    let wsTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const connectSignaling = () => {
+      if (closed) return;
+      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const ws = new WebSocket(`${proto}//${window.location.host}/api/ws/webrtc?role=viewer&deviceId=CAR_001`);
+      webrtcWsRef.current = ws;
+
+      ws.onopen = () => {
+        sendWebRtcSignal({ type: "viewer-ready", deviceId: "CAR_001" });
+      };
+
+      ws.onmessage = (ev) => {
+        if (typeof ev.data !== "string" || ev.data === "pong") return;
+        try {
+          handleIncomingSignal(JSON.parse(ev.data) as Record<string, unknown>);
+        } catch {
+          // ignore
+        }
+      };
+
+      ws.onclose = () => {
+        if (!closed) {
+          wsTimer = setTimeout(connectSignaling, 3000);
+        }
+      };
+      ws.onerror = () => ws.close();
+    };
+
+    connectSignaling();
+
+    // Cross-instance Neon signaling fallback poll when not yet LIVE
+    const pollTimer = setInterval(async () => {
+      if (closed || pcRef.current?.connectionState === "connected") return;
+      try {
+        const res = await fetch(
+          `/api/webrtc/signal?deviceId=CAR_001&target=viewer&afterId=${afterSignalIdRef.current}`,
+          { cache: "no-store" }
+        );
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          signals?: Array<{ id: number; payload: Record<string, unknown> }>;
+          iceServers?: RTCIceServer[];
+        };
+        if (Array.isArray(data.iceServers)) {
+          iceServersRef.current = data.iceServers;
+        }
+        if (Array.isArray(data.signals)) {
+          for (const s of data.signals) {
+            afterSignalIdRef.current = Math.max(afterSignalIdRef.current, s.id);
+            await handleIncomingSignal(s.payload);
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }, 1500);
+
+    return () => {
+      closed = true;
+      if (wsTimer) clearTimeout(wsTimer);
+      clearInterval(pollTimer);
+      webrtcWsRef.current?.close();
+      teardownPeer();
+    };
+  }, [handleIncomingSignal, sendWebRtcSignal, teardownPeer]);
+
+  // --- Desktop Keyboard Fallback (WASD / Arrows + Space E-STOP) ---
+  useEffect(() => {
+    const keys = new Set<string>();
+    const updateFromKeys = () => {
+      let t = 0;
+      let s = 0;
+      if (keys.has("KeyW") || keys.has("ArrowUp")) t += 1;
+      if (keys.has("KeyS") || keys.has("ArrowDown")) t -= 1;
+      if (keys.has("KeyA") || keys.has("ArrowLeft")) s -= 1;
+      if (keys.has("KeyD") || keys.has("ArrowRight")) s += 1;
+      throttleRef.current = t;
+      steerRef.current = s;
+      setUiThrottle(t);
+      setUiSteer(s);
+      if (t === 0 && s === 0 && !eStopLatched) {
+        sendControlJson({ type: "drive", deviceId: "CAR_001", steer: 0, throttle: 0, eStop: false });
+      }
+    };
+    const onDown = (e: KeyboardEvent) => {
+      if (e.code === "Space") {
+        e.preventDefault();
+        triggerEStop();
+        return;
+      }
+      if (!keys.has(e.code)) {
+        keys.add(e.code);
+        updateFromKeys();
+      }
+    };
+    const onUp = (e: KeyboardEvent) => {
+      if (keys.delete(e.code)) updateFromKeys();
+    };
+    window.addEventListener("keydown", onDown);
+    window.addEventListener("keyup", onUp);
+    return () => {
+      window.removeEventListener("keydown", onDown);
+      window.removeEventListener("keyup", onUp);
+    };
+  }, [eStopLatched, sendControlJson, triggerEStop]);
+
+  // --- Multi-Touch Steering Pad (Left) ---
+  const handleSteerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const norm = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+    const clamped = Math.max(-1, Math.min(1, norm));
+    steerRef.current = clamped;
+    setUiSteer(clamped);
+  };
+  const resetSteer = () => {
+    steerRef.current = 0;
+    setUiSteer(0);
+    if (!eStopLatched) {
+      sendControlJson({
+        type: "drive",
+        deviceId: "CAR_001",
+        steer: 0,
+        throttle: Number(throttleRef.current.toFixed(2)),
+        eStop: false,
+      });
+    }
+  };
+
+  // --- Multi-Touch Throttle Slider (Right) ---
+  const handleThrottleMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const norm = 1 - ((e.clientY - rect.top) / rect.height) * 2;
+    const clamped = Math.max(-1, Math.min(1, norm));
+    throttleRef.current = clamped;
+    setUiThrottle(clamped);
+  };
+  const resetThrottle = () => {
+    throttleRef.current = 0;
+    setUiThrottle(0);
+    if (!eStopLatched) {
+      sendControlJson({
+        type: "drive",
+        deviceId: "CAR_001",
+        steer: Number(steerRef.current.toFixed(2)),
+        throttle: 0,
+        eStop: false,
+      });
+    }
+  };
+
+  return (
+    <main className="relative w-screen h-[100dvh] bg-zinc-950 overflow-hidden touch-none select-none">
+      {/* Layer 1: Independent WebRTC Video Feed */}
+      <video
+        ref={videoRef}
+        autoPlay
+        playsInline
+        muted
+        className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-300 ${
+          camState === "LIVE" ? "opacity-100" : "opacity-0 pointer-events-none"
+        }`}
+      />
+
+      {/* Camera Standby / Offline Fallback Backdrop */}
+      {camState !== "LIVE" && (
+        <div className="absolute inset-0 flex flex-col items-center justify-center bg-[radial-gradient(circle_at_center,#18181b_0%,#09090b_70%)] px-6 text-center pointer-events-none">
+          <div className="px-4 py-2 rounded-full border border-zinc-800 bg-zinc-900/80 text-xs font-mono tracking-wider text-zinc-400">
+            {camState === "CONNECTING"
+              ? "WEBRTC HANDSHAKING WITH MOUNTED PHONE..."
+              : "CAMERA OFFLINE — ESP32 DIRECT CONTROL ACTIVE"}
+          </div>
+        </div>
+      )}
+
+      {/* Layer 2: Top HUD Bar */}
+      <header className="relative z-20 flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-zinc-950/75 backdrop-blur-md border-b border-zinc-800/80">
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="text-xs font-bold tracking-wider text-white font-mono">CAR_001</span>
+          <span
+            className={`px-2 py-0.5 rounded-full text-[11px] font-bold font-mono ${
+              espOnline
+                ? "bg-emerald-500/20 text-emerald-400 border border-emerald-500/40"
+                : wsConnected
+                ? "bg-amber-500/20 text-amber-300 border border-amber-500/40"
+                : "bg-rose-500/20 text-rose-400 border border-rose-500/40"
+            }`}
+          >
+            {espOnline ? "ESP32 ONLINE" : wsConnected ? "WS READY (WAIT ESP)" : "WS RECONNECTING"}
+          </span>
+          <span
+            className={`px-2 py-0.5 rounded-full text-[11px] font-bold font-mono ${
+              camState === "LIVE"
+                ? "bg-sky-500/20 text-sky-300 border border-sky-500/40"
+                : "bg-zinc-800 text-zinc-400 border border-zinc-700"
+            }`}
+          >
+            CAM: {camState}
+          </span>
+          {telemetry.battV !== undefined && (
+            <span className="text-[11px] font-mono text-zinc-300">
+              {telemetry.battV.toFixed(2)}V ({telemetry.battPct ?? 0}%)
+            </span>
+          )}
+          {telemetry.ssid && (
+            <span className="hidden sm:inline text-[11px] font-mono text-zinc-400">
+              {telemetry.ssid}
+            </span>
+          )}
+          {telemetry.lat && telemetry.lng ? (
+            <a
+              href={`https://maps.google.com/?q=${telemetry.lat},${telemetry.lng}`}
+              target="_blank"
+              rel="noreferrer"
+              className="text-[11px] font-mono text-sky-400 underline"
+            >
+              GPS
+            </a>
+          ) : null}
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              const next = !torchOn;
+              setTorchOn(next);
+              sendWebRtcSignal({ type: "cam-ctrl", torchOn: next });
+            }}
+            disabled={camState !== "LIVE"}
+            className={`px-2.5 py-1 rounded-lg text-xs font-semibold border ${
+              torchOn
+                ? "bg-amber-400 text-zinc-950 border-amber-300"
+                : "bg-zinc-900 text-zinc-300 border-zinc-700 disabled:opacity-40"
+            }`}
+          >
+            Torch
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const next = !frontCam;
+              setFrontCam(next);
+              sendWebRtcSignal({ type: "cam-ctrl", frontCamera: next });
+            }}
+            disabled={camState !== "LIVE"}
+            className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-zinc-900 text-zinc-300 border border-zinc-700 disabled:opacity-40"
+          >
+            Flip Cam
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowSettings((v) => !v)}
+            className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-zinc-900 text-zinc-300 border border-zinc-700"
+          >
+            Settings
+          </button>
+        </div>
+      </header>
+
+      {/* Optional Settings Modal */}
+      {showSettings && (
+        <div className="absolute top-14 right-3 z-30 w-80 max-w-[92vw] rounded-2xl bg-zinc-900/95 border border-zinc-700 p-4 shadow-2xl space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-bold uppercase tracking-wider text-zinc-200">
+              Hardware & TURN Settings
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowSettings(false)}
+              className="text-xs text-zinc-400 hover:text-white"
+            >
+              Close
+            </button>
+          </div>
+          <div className="flex items-center justify-between rounded-xl bg-zinc-950 p-2.5 border border-zinc-800">
+            <span className="text-xs text-zinc-300">
+              Phone Charger Relay ({telemetry.chargeRelay ? "ON" : "OFF"})
+            </span>
+            <button
+              type="button"
+              onClick={() =>
+                sendControlJson({
+                  type: "config",
+                  deviceId: "CAR_001",
+                  chargeRelay: !telemetry.chargeRelay,
+                })
+              }
+              className="px-2.5 py-1 rounded-lg text-xs font-bold bg-emerald-500 text-zinc-950"
+            >
+              Toggle
+            </button>
+          </div>
+          <div className="space-y-1.5">
+            <label className="block text-[11px] text-zinc-400">Custom TURN URL (optional)</label>
+            <input
+              value={turnUrl}
+              onChange={(e) => setTurnUrl(e.target.value)}
+              placeholder="turn:your-turn-host:3478"
+              className="w-full rounded-lg bg-zinc-950 border border-zinc-700 px-2.5 py-1.5 text-xs text-white"
+            />
+            <div className="grid grid-cols-2 gap-1.5">
+              <input
+                value={turnUser}
+                onChange={(e) => setTurnUser(e.target.value)}
+                placeholder="TURN user"
+                className="rounded-lg bg-zinc-950 border border-zinc-700 px-2.5 py-1.5 text-xs text-white"
+              />
+              <input
+                value={turnPass}
+                onChange={(e) => setTurnPass(e.target.value)}
+                placeholder="TURN pass"
+                className="rounded-lg bg-zinc-950 border border-zinc-700 px-2.5 py-1.5 text-xs text-white"
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Layer 3: Bottom Multi-Touch Controls + Emergency STOP */}
+      <div className="absolute inset-x-0 bottom-0 z-20 flex items-end justify-between px-4 pb-5 pt-2 pointer-events-none">
+        {/* Left Steering Joystick */}
+        <div className="pointer-events-auto flex flex-col items-center gap-1.5">
+          <div
+            onPointerDown={(e) => {
+              e.currentTarget.setPointerCapture(e.pointerId);
+              handleSteerMove(e);
+            }}
+            onPointerMove={(e) => {
+              if (e.buttons > 0 || e.pressure > 0) handleSteerMove(e);
+            }}
+            onPointerUp={resetSteer}
+            onPointerCancel={resetSteer}
+            className="relative w-40 h-24 rounded-full bg-zinc-900/75 border-2 border-zinc-700/80 backdrop-blur-sm flex items-center justify-center touch-none"
+          >
+            <div className="w-28 h-1 rounded-full bg-zinc-700/70" />
+            <div
+              style={{ transform: `translateX(${uiSteer * 52}px)` }}
+              className="absolute w-12 h-12 rounded-full bg-emerald-400/90 border-2 border-white shadow-lg"
+            />
+          </div>
+          <span className="text-[10px] font-mono text-zinc-400">
+            STEER {uiSteer.toFixed(2)}
+          </span>
+        </div>
+
+        {/* Center Emergency STOP / RESUME */}
+        <div className="pointer-events-auto flex flex-col items-center gap-2 pb-1">
+          {!eStopLatched ? (
+            <button
+              type="button"
+              onClick={triggerEStop}
+              className="w-24 h-24 rounded-full bg-rose-600 active:bg-rose-500 border-4 border-rose-300 shadow-[0_0_30px_rgba(225,29,72,0.65)] text-white font-black text-sm tracking-wider"
+            >
+              STOP
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={resumeDrive}
+              className="w-24 h-24 rounded-full bg-emerald-500 active:bg-emerald-400 border-4 border-emerald-200 shadow-[0_0_25px_rgba(16,185,129,0.6)] text-zinc-950 font-black text-xs tracking-wider"
+            >
+              RESUME
+            </button>
+          )}
+        </div>
+
+        {/* Right Throttle Slider */}
+        <div className="pointer-events-auto flex flex-col items-center gap-1.5">
+          <div
+            onPointerDown={(e) => {
+              e.currentTarget.setPointerCapture(e.pointerId);
+              handleThrottleMove(e);
+            }}
+            onPointerMove={(e) => {
+              if (e.buttons > 0 || e.pressure > 0) handleThrottleMove(e);
+            }}
+            onPointerUp={resetThrottle}
+            onPointerCancel={resetThrottle}
+            className="relative w-24 h-44 rounded-full bg-zinc-900/75 border-2 border-zinc-700/80 backdrop-blur-sm flex items-center justify-center touch-none"
+          >
+            <div className="w-1 h-32 rounded-full bg-zinc-700/70" />
+            <div
+              style={{ transform: `translateY(${-uiThrottle * 62}px)` }}
+              className="absolute w-12 h-12 rounded-full bg-sky-400/90 border-2 border-white shadow-lg"
+            />
+          </div>
+          <span className="text-[10px] font-mono text-zinc-400">
+            THROTTLE {uiThrottle.toFixed(2)}
+          </span>
+        </div>
+      </div>
+    </main>
+  );
+}

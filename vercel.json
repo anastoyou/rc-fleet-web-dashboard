@@ -1,0 +1,7 @@
+{
+  "functions": {
+    "app/api/ws/**/*.ts": {
+      "maxDuration": 300
+    }
+  }
+}
