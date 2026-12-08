@@ -5,11 +5,30 @@ export async function GET(request: Request) {
   const url = new URL(request.url);
   const deviceId = url.searchParams.get("deviceId") || "CAR_001";
   const hub = getHub();
-  const espOnline = (hub.espControlSockets.get(deviceId)?.size ?? 0) > 0;
+  const lastSeen = hub.espLastSeenMs.get(deviceId) ?? 0;
+  let espOnline = (hub.espControlSockets.get(deviceId)?.size ?? 0) > 0 && Date.now() - lastSeen < 7000;
+  let telemetry = hub.latestTelemetry.get(deviceId) ?? null;
+
+  if (!espOnline) {
+    try {
+      await ensureTables();
+      const res = await neonQuery<{ latest_telemetry: Record<string, unknown> | null }>(
+        `SELECT latest_telemetry FROM rc_live_bus WHERE device_id = $1 AND tel_updated_at > NOW() - INTERVAL '5 seconds'`,
+        [deviceId]
+      );
+      if (res.rows[0]) {
+        espOnline = true;
+        telemetry = res.rows[0].latest_telemetry ?? telemetry;
+      }
+    } catch {
+      // ignore transient DB error
+    }
+  }
+
   return NextResponse.json({
     deviceId,
     espOnline,
-    telemetry: hub.latestTelemetry.get(deviceId) ?? null,
+    telemetry,
   });
 }
 
