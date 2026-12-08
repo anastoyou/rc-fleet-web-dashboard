@@ -46,6 +46,8 @@ export async function GET(request: Request) {
       clearInterval(syncTimer);
       targetSet.delete(ws);
       if (role === "esp32" && targetSet.size === 0) {
+        hub.espLastSeenMs.delete(deviceId);
+        hub.latestTelemetry.delete(deviceId);
         const offlineMsg = JSON.stringify({ type: "esp_status", deviceId, online: false });
         hub.webControlSockets.get(deviceId)?.forEach((c) => safeSend(c, offlineMsg));
         // Mark DB telemetry stale immediately so controllers on other instances see offline

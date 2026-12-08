@@ -193,12 +193,10 @@ export default function CameraPublisherPage() {
               const healthy =
                 state === "connected" ||
                 ((state === "connecting" || state === "new") && now - lastOfferMsRef.current < 20000);
-              if (sid !== currentSidRef.current || !healthy) {
-                if (now - lastOfferMsRef.current > 1500) {
-                  currentSidRef.current = sid;
-                  lastOfferMsRef.current = now;
-                  await createAndSendOffer(sid);
-                }
+              if (sid !== currentSidRef.current || (!healthy && now - lastOfferMsRef.current > 1500)) {
+                currentSidRef.current = sid;
+                lastOfferMsRef.current = now;
+                await createAndSendOffer(sid);
               }
             } else if (type === "answer" && typeof msg.sdp === "string") {
               const sid = (msg.sid as string) || "";
