@@ -42,44 +42,20 @@ export default function RcControllerPage() {
   const [uiThrottle, setUiThrottle] = useState(0);
   const seqRef = useRef(1);
   const controlWsRef = useRef<WebSocket | null>(null);
-  const lastEspSeenRef = useRef(0);
+  const lastEspLiveMsRef = useRef(0);
 
   // === 2. Independent WebRTC Video State ===
   const [camState, setCamState] = useState<"OFFLINE" | "CONNECTING" | "LIVE">("OFFLINE");
-  const [camDetail, setCamDetail] = useState("Waiting for camera node...");
+  const [camDetail, setCamDetail] = useState("Waiting for mounted phone camera...");
   const [torchOn, setTorchOn] = useState(false);
   const [frontCam, setFrontCam] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
-  const [turnUrl, setTurnUrl] = useState("");
-  const [turnUser, setTurnUser] = useState("");
-  const [turnPass, setTurnPass] = useState("");
-  const turnUrlRef = useRef("");
-  const turnUserRef = useRef("");
-  const turnPassRef = useRef("");
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const iceServersRef = useRef<RTCIceServer[]>(DEFAULT_ICE);
   const afterSignalIdRef = useRef(0);
   const pendingCandidatesRef = useRef<RTCIceCandidateInit[]>([]);
-  const disconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const connectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    try {
-      const savedUrl = localStorage.getItem("rc_turn_url") || "";
-      const savedUser = localStorage.getItem("rc_turn_user") || "";
-      const savedPass = localStorage.getItem("rc_turn_pass") || "";
-      setTurnUrl(savedUrl);
-      setTurnUser(savedUser);
-      setTurnPass(savedPass);
-      turnUrlRef.current = savedUrl;
-      turnUserRef.current = savedUser;
-      turnPassRef.current = savedPass;
-    } catch {
-      // ignore storage errors
-    }
-  }, []);
 
   // --- Send Control Command over WebSocket ---
   const sendControlJson = useCallback((obj: Record<string, unknown>) => {
@@ -115,13 +91,15 @@ export default function RcControllerPage() {
         try {
           const data = JSON.parse(ev.data) as EspTelemetry & { telemetry?: EspTelemetry };
           if (data.type === "esp_status") {
-            const online = Boolean(data.online);
-            setEspOnline(online);
-            if (online) lastEspSeenRef.current = Date.now();
+            const isOnline = Boolean(data.online);
+            setEspOnline(isOnline);
+            if (isOnline) {
+              lastEspLiveMsRef.current = Date.now();
+            }
           } else if (data.type === "cached_telemetry" && data.telemetry) {
             setTelemetry(data.telemetry);
           } else if (data.type === "telemetry" || data.battV !== undefined) {
-            lastEspSeenRef.current = Date.now();
+            lastEspLiveMsRef.current = Date.now();
             setEspOnline(true);
             setTelemetry(data);
           }
@@ -146,7 +124,7 @@ export default function RcControllerPage() {
 
     connect();
     const watchdog = setInterval(() => {
-      if (lastEspSeenRef.current > 0 && Date.now() - lastEspSeenRef.current > 5000) {
+      if (lastEspLiveMsRef.current > 0 && Date.now() - lastEspLiveMsRef.current > 6000) {
         setEspOnline(false);
       }
     }, 1000);
@@ -218,38 +196,23 @@ export default function RcControllerPage() {
     }
   }, []);
 
-  const clearPeerTimers = useCallback(() => {
-    if (disconnectTimerRef.current) {
-      clearTimeout(disconnectTimerRef.current);
-      disconnectTimerRef.current = null;
+  const teardownPeer = useCallback((rotateSid = false, detail = "Waiting for mounted phone camera...") => {
+    if (pcRef.current) {
+      pcRef.current.close();
+      pcRef.current = null;
     }
-    if (connectTimeoutRef.current) {
-      clearTimeout(connectTimeoutRef.current);
-      connectTimeoutRef.current = null;
+    pendingCandidatesRef.current = [];
+    seenCandRef.current.clear();
+    lastOfferSdpRef.current = "";
+    if (rotateSid) {
+      sidRef.current = Math.random().toString(36).slice(2, 10);
     }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setCamState("OFFLINE");
+    setCamDetail(detail);
   }, []);
-
-  const teardownPeer = useCallback(
-    (rotateSid = false, detail = "Waiting for camera node...") => {
-      clearPeerTimers();
-      if (pcRef.current) {
-        pcRef.current.close();
-        pcRef.current = null;
-      }
-      pendingCandidatesRef.current = [];
-      seenCandRef.current.clear();
-      lastOfferSdpRef.current = "";
-      if (rotateSid) {
-        sidRef.current = Math.random().toString(36).slice(2, 10);
-      }
-      if (videoRef.current) {
-        videoRef.current.srcObject = null;
-      }
-      setCamState("OFFLINE");
-      setCamDetail(detail);
-    },
-    [clearPeerTimers]
-  );
 
   const handleIncomingSignal = useCallback(
     async (msg: Record<string, unknown>) => {
@@ -259,13 +222,13 @@ export default function RcControllerPage() {
         return; // stale signal from an older viewer session
       }
       if (type === "camera-offline") {
-        teardownPeer(true, "Camera node offline");
+        teardownPeer(true, "Camera disconnected — waiting for reconnect...");
         return;
       }
       if (type === "camera-ready") {
         if (pcRef.current?.connectionState !== "connected") {
           setCamState((s) => (s === "LIVE" ? s : "CONNECTING"));
-          setCamDetail("Camera detected — requesting stream...");
+          setCamDetail("Camera detected — requesting WebRTC offer...");
           await sendWebRtcSignal({ type: "viewer-ready", deviceId: "CAR_001" });
         }
         return;
@@ -273,48 +236,16 @@ export default function RcControllerPage() {
       if (type === "offer" && typeof msg.sdp === "string") {
         if (msg.sdp === lastOfferSdpRef.current) return;
         lastOfferSdpRef.current = msg.sdp;
-        clearPeerTimers();
         if (pcRef.current) {
           pcRef.current.close();
           pcRef.current = null;
         }
         seenCandRef.current.clear();
         setCamState("CONNECTING");
-        setCamDetail("Offer received — negotiating ICE...");
+        setCamDetail("WebRTC offer received — negotiating ICE...");
         const servers = [...iceServersRef.current];
-        const customUrl = turnUrlRef.current.trim();
-        if (customUrl) {
-          servers.push({
-            urls: customUrl,
-            username: turnUserRef.current.trim() || undefined,
-            credential: turnPassRef.current.trim() || undefined,
-          });
-        }
         const pc = new RTCPeerConnection({ iceServers: servers });
         pcRef.current = pc;
-
-        connectTimeoutRef.current = setTimeout(() => {
-          if (pc !== pcRef.current) return;
-          if (pc.connectionState !== "connected" && pc.iceConnectionState !== "connected" && pc.iceConnectionState !== "completed") {
-            const hasTurn = Boolean(turnUrlRef.current.trim()) || iceServersRef.current.some((s) => String(s.urls).startsWith("turn"));
-            teardownPeer(
-              true,
-              hasTurn ? "ICE handshake timed out — retrying..." : "ICE timed out — add TURN in Settings if on different networks"
-            );
-          }
-        }, 15000);
-
-        const markLiveIfReady = () => {
-          if (pc !== pcRef.current) return;
-          const iceOk = pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed";
-          const connOk = pc.connectionState === "connected";
-          if (connOk || iceOk) {
-            clearPeerTimers();
-            setCamState("LIVE");
-            setCamDetail("Live");
-            videoRef.current?.play().catch(() => {});
-          }
-        };
 
         pc.ontrack = (ev) => {
           const video = videoRef.current;
@@ -323,7 +254,8 @@ export default function RcControllerPage() {
           video.srcObject = stream;
           video.muted = true;
           video.play().catch(() => {});
-          markLiveIfReady();
+          setCamState("LIVE");
+          setCamDetail("Live WebRTC stream active");
         };
 
         pc.onicecandidate = (ev) => {
@@ -339,33 +271,20 @@ export default function RcControllerPage() {
 
         pc.oniceconnectionstatechange = () => {
           if (pc !== pcRef.current) return;
-          const iceState = pc.iceConnectionState;
-          if (iceState === "connected" || iceState === "completed") {
-            markLiveIfReady();
-          } else if (iceState === "disconnected") {
-            setCamDetail("ICE disconnected — recovering...");
-            if (!disconnectTimerRef.current) {
-              disconnectTimerRef.current = setTimeout(() => {
-                if (pc === pcRef.current && pc.iceConnectionState === "disconnected") {
-                  teardownPeer(true, "ICE connection lost — retrying...");
-                }
-              }, 4000);
-            }
-          } else if (iceState === "failed" || iceState === "closed") {
-            const hasTurn = Boolean(turnUrlRef.current.trim()) || iceServersRef.current.some((s) => String(s.urls).startsWith("turn"));
-            teardownPeer(
-              true,
-              hasTurn ? "ICE failed — retrying..." : "ICE failed — configure TURN in Settings for cross-network video"
-            );
+          if (pc.iceConnectionState === "failed") {
+            teardownPeer(true, "ICE connection failed — retrying...");
+          } else if (pc.iceConnectionState === "disconnected") {
+            setCamDetail("ICE connection interrupted — recovering...");
           }
         };
 
         pc.onconnectionstatechange = () => {
           if (pc !== pcRef.current) return;
           if (pc.connectionState === "connected") {
-            markLiveIfReady();
+            setCamState("LIVE");
+            setCamDetail("Live WebRTC stream active");
           } else if (pc.connectionState === "failed" || pc.connectionState === "closed") {
-            teardownPeer(true, "WebRTC connection closed — retrying...");
+            teardownPeer(true, "WebRTC connection failed — retrying...");
           }
         };
 
@@ -394,7 +313,7 @@ export default function RcControllerPage() {
         }
       }
     },
-    [clearPeerTimers, sendWebRtcSignal, teardownPeer]
+    [sendWebRtcSignal, teardownPeer]
   );
 
   useEffect(() => {
@@ -543,7 +462,6 @@ export default function RcControllerPage() {
         autoPlay
         playsInline
         muted
-        onLoadedMetadata={() => videoRef.current?.play().catch(() => {})}
         className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-300 ${
           camState === "LIVE" ? "opacity-100" : "opacity-0 pointer-events-none"
         }`}
@@ -552,9 +470,9 @@ export default function RcControllerPage() {
       {/* Camera Standby / Offline Fallback Backdrop */}
       {camState !== "LIVE" && (
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[radial-gradient(circle_at_center,#18181b_0%,#09090b_70%)] px-6 text-center">
-          <div className="px-4 py-2 rounded-full border border-zinc-800 bg-zinc-900/80 text-xs font-mono tracking-wider text-zinc-300">
+          <div className="px-4 py-2 rounded-full border border-zinc-800 bg-zinc-900/80 text-xs font-mono tracking-wider text-zinc-400">
             {camState === "CONNECTING"
-              ? "WEBRTC HANDSHAKING WITH CAMERA..."
+              ? "WEBRTC HANDSHAKING WITH MOUNTED PHONE..."
               : "CAMERA OFFLINE — ESP32 DIRECT CONTROL ACTIVE"}
           </div>
           <p className="text-[11px] font-mono text-zinc-500 max-w-md">{camDetail}</p>
@@ -569,14 +487,6 @@ export default function RcControllerPage() {
             >
               Retry Camera
             </button>
-            <a
-              href="/camera"
-              target="_blank"
-              rel="noreferrer"
-              className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 border border-sky-500/40"
-            >
-              Open Browser Camera (/camera)
-            </a>
           </div>
         </div>
       )}
@@ -605,6 +515,19 @@ export default function RcControllerPage() {
           >
             CAM: {camState}
           </span>
+          {espOnline && (
+            <span
+              className={`px-2 py-0.5 rounded-full text-[11px] font-bold font-mono ${
+                telemetry.phoneOnline
+                  ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                  : "bg-amber-500/15 text-amber-300 border border-amber-500/30"
+              }`}
+            >
+              {telemetry.phoneOnline
+                ? `USB PHONE ${telemetry.phoneBatt ?? 0}%`
+                : `USB PHONE OFF${telemetry.chargeRelay ? " (CHG ON)" : ""}`}
+            </span>
+          )}
           {telemetry.battV !== undefined && (
             <span className="text-[11px] font-mono text-zinc-300">
               {telemetry.battV.toFixed(2)}V ({telemetry.battPct ?? 0}%)
@@ -671,7 +594,7 @@ export default function RcControllerPage() {
         <div className="absolute top-14 right-3 z-30 w-80 max-w-[92vw] rounded-2xl bg-zinc-900/95 border border-zinc-700 p-4 shadow-2xl space-y-3">
           <div className="flex items-center justify-between">
             <span className="text-xs font-bold uppercase tracking-wider text-zinc-200">
-              Hardware & TURN Settings
+              Hardware Settings
             </span>
             <button
               type="button"
@@ -699,65 +622,6 @@ export default function RcControllerPage() {
               Toggle
             </button>
           </div>
-          <div className="space-y-1.5">
-            <label className="block text-[11px] text-zinc-400">Custom TURN URL (optional)</label>
-            <input
-              value={turnUrl}
-              onChange={(e) => {
-                setTurnUrl(e.target.value);
-                turnUrlRef.current = e.target.value;
-                try {
-                  localStorage.setItem("rc_turn_url", e.target.value);
-                } catch {}
-              }}
-              placeholder="turn:your-turn-host:3478"
-              className="w-full rounded-lg bg-zinc-950 border border-zinc-700 px-2.5 py-1.5 text-xs text-white"
-            />
-            <div className="grid grid-cols-2 gap-1.5">
-              <input
-                value={turnUser}
-                onChange={(e) => {
-                  setTurnUser(e.target.value);
-                  turnUserRef.current = e.target.value;
-                  try {
-                    localStorage.setItem("rc_turn_user", e.target.value);
-                  } catch {}
-                }}
-                placeholder="TURN user"
-                className="rounded-lg bg-zinc-950 border border-zinc-700 px-2.5 py-1.5 text-xs text-white"
-              />
-              <input
-                value={turnPass}
-                onChange={(e) => {
-                  setTurnPass(e.target.value);
-                  turnPassRef.current = e.target.value;
-                  try {
-                    localStorage.setItem("rc_turn_pass", e.target.value);
-                  } catch {}
-                }}
-                placeholder="TURN pass"
-                className="rounded-lg bg-zinc-950 border border-zinc-700 px-2.5 py-1.5 text-xs text-white"
-              />
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                teardownPeer(true, "Applying TURN & reconnecting...");
-                sendWebRtcSignal({ type: "viewer-ready", deviceId: "CAR_001" });
-              }}
-              className="w-full py-1.5 rounded-lg text-xs font-bold bg-sky-500 text-zinc-950"
-            >
-              Apply & Reconnect Camera
-            </button>
-          </div>
-          <a
-            href="/camera"
-            target="_blank"
-            rel="noreferrer"
-            className="block w-full text-center py-1.5 rounded-lg text-xs font-semibold bg-zinc-800 text-zinc-200 border border-zinc-700"
-          >
-            Open Browser Camera Node (/camera)
-          </a>
         </div>
       )}
 
