@@ -50,12 +50,6 @@ export default function RcControllerPage() {
   const [torchOn, setTorchOn] = useState(false);
   const [frontCam, setFrontCam] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
-  const [turnUrl, setTurnUrl] = useState("");
-  const [turnUser, setTurnUser] = useState("");
-  const [turnPass, setTurnPass] = useState("");
-  const turnUrlRef = useRef("");
-  const turnUserRef = useRef("");
-  const turnPassRef = useRef("");
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
@@ -141,23 +135,6 @@ export default function RcControllerPage() {
       if (pingTimer) clearInterval(pingTimer);
       controlWsRef.current?.close();
     };
-  }, []);
-
-  // Load saved TURN config once
-  useEffect(() => {
-    try {
-      const u = localStorage.getItem("rc_turn_url") ?? "";
-      const usr = localStorage.getItem("rc_turn_user") ?? "";
-      const pw = localStorage.getItem("rc_turn_pass") ?? "";
-      setTurnUrl(u);
-      setTurnUser(usr);
-      setTurnPass(pw);
-      turnUrlRef.current = u;
-      turnUserRef.current = usr;
-      turnPassRef.current = pw;
-    } catch {
-      // ignore storage errors
-    }
   }, []);
 
   // --- 20 Hz Drive Loop (independent of WebRTC) ---
@@ -267,13 +244,6 @@ export default function RcControllerPage() {
         setCamState("CONNECTING");
         setCamDetail("WebRTC offer received — negotiating ICE...");
         const servers = [...iceServersRef.current];
-        if (turnUrlRef.current.trim()) {
-          servers.push({
-            urls: turnUrlRef.current.trim(),
-            username: turnUserRef.current.trim() || undefined,
-            credential: turnPassRef.current.trim() || undefined,
-          });
-        }
         const pc = new RTCPeerConnection({ iceServers: servers });
         pcRef.current = pc;
 
@@ -302,7 +272,7 @@ export default function RcControllerPage() {
         pc.oniceconnectionstatechange = () => {
           if (pc !== pcRef.current) return;
           if (pc.iceConnectionState === "failed") {
-            teardownPeer(true, "ICE failed — check Wi-Fi or configure TURN in Settings");
+            teardownPeer(true, "ICE connection failed — retrying...");
           } else if (pc.iceConnectionState === "disconnected") {
             setCamDetail("ICE connection interrupted — recovering...");
           }
@@ -517,14 +487,6 @@ export default function RcControllerPage() {
             >
               Retry Camera
             </button>
-            <a
-              href="/camera"
-              target="_blank"
-              rel="noreferrer"
-              className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 border border-sky-500/40"
-            >
-              Open Browser Camera (/camera)
-            </a>
           </div>
         </div>
       )}
@@ -632,7 +594,7 @@ export default function RcControllerPage() {
         <div className="absolute top-14 right-3 z-30 w-80 max-w-[92vw] rounded-2xl bg-zinc-900/95 border border-zinc-700 p-4 shadow-2xl space-y-3">
           <div className="flex items-center justify-between">
             <span className="text-xs font-bold uppercase tracking-wider text-zinc-200">
-              Hardware & TURN Settings
+              Hardware Settings
             </span>
             <button
               type="button"
@@ -660,65 +622,6 @@ export default function RcControllerPage() {
               Toggle
             </button>
           </div>
-          <div className="space-y-1.5">
-            <label className="block text-[11px] text-zinc-400">Custom TURN URL (optional)</label>
-            <input
-              value={turnUrl}
-              onChange={(e) => {
-                setTurnUrl(e.target.value);
-                turnUrlRef.current = e.target.value;
-                try {
-                  localStorage.setItem("rc_turn_url", e.target.value);
-                } catch {}
-              }}
-              placeholder="turn:your-turn-host:3478"
-              className="w-full rounded-lg bg-zinc-950 border border-zinc-700 px-2.5 py-1.5 text-xs text-white"
-            />
-            <div className="grid grid-cols-2 gap-1.5">
-              <input
-                value={turnUser}
-                onChange={(e) => {
-                  setTurnUser(e.target.value);
-                  turnUserRef.current = e.target.value;
-                  try {
-                    localStorage.setItem("rc_turn_user", e.target.value);
-                  } catch {}
-                }}
-                placeholder="TURN user"
-                className="rounded-lg bg-zinc-950 border border-zinc-700 px-2.5 py-1.5 text-xs text-white"
-              />
-              <input
-                value={turnPass}
-                onChange={(e) => {
-                  setTurnPass(e.target.value);
-                  turnPassRef.current = e.target.value;
-                  try {
-                    localStorage.setItem("rc_turn_pass", e.target.value);
-                  } catch {}
-                }}
-                placeholder="TURN pass"
-                className="rounded-lg bg-zinc-950 border border-zinc-700 px-2.5 py-1.5 text-xs text-white"
-              />
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                teardownPeer(true, "Applying TURN & reconnecting...");
-                sendWebRtcSignal({ type: "viewer-ready", deviceId: "CAR_001" });
-              }}
-              className="w-full py-1.5 rounded-lg text-xs font-bold bg-sky-500 text-zinc-950"
-            >
-              Apply & Reconnect Camera
-            </button>
-          </div>
-          <a
-            href="/camera"
-            target="_blank"
-            rel="noreferrer"
-            className="block w-full text-center py-1.5 rounded-lg text-xs font-semibold bg-zinc-800 text-zinc-200 border border-zinc-700"
-          >
-            Open Browser Camera Node (/camera)
-          </a>
         </div>
       )}
 
