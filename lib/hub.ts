@@ -10,6 +10,7 @@ export interface SignalItem {
 
 export interface RcHub {
   espControlSockets: Map<string, Set<WebSocket>>;
+  espLastSeenMs: Map<string, number>;
   webControlSockets: Map<string, Set<WebSocket>>;
   latestTelemetry: Map<string, Record<string, unknown>>;
   webrtcPeers: Map<string, { camera: Set<WebSocket>; viewers: Set<WebSocket> }>;
@@ -27,6 +28,7 @@ export function getHub(): RcHub {
   if (!globalThis.__rcHub) {
     globalThis.__rcHub = {
       espControlSockets: new Map(),
+      espLastSeenMs: new Map(),
       webControlSockets: new Map(),
       latestTelemetry: new Map(),
       webrtcPeers: new Map(),
