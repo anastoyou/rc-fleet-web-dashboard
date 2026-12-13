@@ -31,6 +31,7 @@ const DEFAULT_ICE: RTCIceServer[] = [
 
 export default function RcControllerPage() {
   // === 1. Independent Vehicle Control WebSocket State ===
+  const [selectedVehicle, setSelectedVehicle] = useState("CAR_001");
   const [wsConnected, setWsConnected] = useState(false);
   const [espOnline, setEspOnline] = useState(false);
   const [telemetry, setTelemetry] = useState<EspTelemetry>({});
@@ -75,7 +76,7 @@ export default function RcControllerPage() {
     const connect = () => {
       if (closed) return;
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const ws = new WebSocket(`${proto}//${window.location.host}/api/ws/control?role=controller&deviceId=CAR_001`);
+      const ws = new WebSocket(`${proto}//${window.location.host}/api/ws/control?role=controller&deviceId=${encodeURIComponent(selectedVehicle)}`);
       controlWsRef.current = ws;
 
       ws.onopen = () => {
@@ -135,7 +136,7 @@ export default function RcControllerPage() {
       if (pingTimer) clearInterval(pingTimer);
       controlWsRef.current?.close();
     };
-  }, []);
+  }, [selectedVehicle]);
 
   // --- 20 Hz Drive Loop (independent of WebRTC) ---
   useEffect(() => {
@@ -146,7 +147,7 @@ export default function RcControllerPage() {
       if (Math.abs(s) > 0.02 || Math.abs(t) > 0.02) {
         sendControlJson({
           type: "drive",
-          deviceId: "CAR_001",
+          deviceId: selectedVehicle,
           seq: seqRef.current++,
           steer: Number(s.toFixed(2)),
           throttle: Number(t.toFixed(2)),
@@ -155,7 +156,7 @@ export default function RcControllerPage() {
       }
     }, 50);
     return () => clearInterval(iv);
-  }, [eStopLatched, sendControlJson]);
+  }, [eStopLatched, selectedVehicle, sendControlJson]);
 
   const triggerEStop = useCallback(() => {
     setEStopLatched(true);
@@ -163,16 +164,16 @@ export default function RcControllerPage() {
     throttleRef.current = 0;
     setUiSteer(0);
     setUiThrottle(0);
-    const pkt = { type: "estop", deviceId: "CAR_001", steer: 0, throttle: 0, eStop: true };
+    const pkt = { type: "estop", deviceId: selectedVehicle, steer: 0, throttle: 0, eStop: true };
     sendControlJson(pkt);
     setTimeout(() => sendControlJson(pkt), 60);
     setTimeout(() => sendControlJson(pkt), 140);
-  }, [sendControlJson]);
+  }, [selectedVehicle, sendControlJson]);
 
   const resumeDrive = useCallback(() => {
     setEStopLatched(false);
-    sendControlJson({ type: "drive", deviceId: "CAR_001", steer: 0, throttle: 0, eStop: false });
-  }, [sendControlJson]);
+    sendControlJson({ type: "drive", deviceId: selectedVehicle, steer: 0, throttle: 0, eStop: false });
+  }, [selectedVehicle, sendControlJson]);
 
   // --- Independent WebRTC Signaling (REST + Neon, instance-independent) + PeerConnection ---
   const sidRef = useRef(Math.random().toString(36).slice(2, 10));
@@ -385,7 +386,7 @@ export default function RcControllerPage() {
       setUiThrottle(t);
       setUiSteer(s);
       if (t === 0 && s === 0 && !eStopLatched) {
-        sendControlJson({ type: "drive", deviceId: "CAR_001", steer: 0, throttle: 0, eStop: false });
+        sendControlJson({ type: "drive", deviceId: selectedVehicle, steer: 0, throttle: 0, eStop: false });
       }
     };
     const onDown = (e: KeyboardEvent) => {
@@ -408,7 +409,7 @@ export default function RcControllerPage() {
       window.removeEventListener("keydown", onDown);
       window.removeEventListener("keyup", onUp);
     };
-  }, [eStopLatched, sendControlJson, triggerEStop]);
+  }, [eStopLatched, selectedVehicle, sendControlJson, triggerEStop]);
 
   // --- Multi-Touch Steering Pad (Left) ---
   const handleSteerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -424,7 +425,7 @@ export default function RcControllerPage() {
     if (!eStopLatched) {
       sendControlJson({
         type: "drive",
-        deviceId: "CAR_001",
+        deviceId: selectedVehicle,
         steer: 0,
         throttle: Number(throttleRef.current.toFixed(2)),
         eStop: false,
@@ -446,7 +447,7 @@ export default function RcControllerPage() {
     if (!eStopLatched) {
       sendControlJson({
         type: "drive",
-        deviceId: "CAR_001",
+        deviceId: selectedVehicle,
         steer: Number(steerRef.current.toFixed(2)),
         throttle: 0,
         eStop: false,
@@ -494,7 +495,22 @@ export default function RcControllerPage() {
       {/* Layer 2: Top HUD Bar */}
       <header className="relative z-20 flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-zinc-950/75 backdrop-blur-md border-b border-zinc-800/80">
         <div className="flex items-center gap-2 flex-wrap">
-          <span className="text-xs font-bold tracking-wider text-white font-mono">CAR_001</span>
+          <select
+            aria-label="Select vehicle"
+            value={selectedVehicle}
+            onChange={(e) => {
+              setEspOnline(false);
+              setTelemetry({});
+              setSelectedVehicle(e.target.value);
+            }}
+            className="text-xs font-bold tracking-wider text-white font-mono bg-zinc-900 border border-zinc-700 rounded-lg px-2 py-1 focus:outline-none focus:border-emerald-500"
+          >
+            <option value="CAR_001">6x6 (CAR_001)</option>
+            <option value="CAR_002">F1 (CAR_002)</option>
+            <option value="CAR_003">Audi (CAR_003)</option>
+            <option value="CAR_004">Lamborghini (CAR_004)</option>
+            <option value="EXCAVATOR_001">Excavator</option>
+          </select>
           <span
             className={`px-2 py-0.5 rounded-full text-[11px] font-bold font-mono ${
               espOnline
@@ -613,7 +629,7 @@ export default function RcControllerPage() {
               onClick={() =>
                 sendControlJson({
                   type: "config",
-                  deviceId: "CAR_001",
+                  deviceId: selectedVehicle,
                   chargeRelay: !telemetry.chargeRelay,
                 })
               }
